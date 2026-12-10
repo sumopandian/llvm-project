@@ -82,6 +82,8 @@ void Sema::ActOnUnrealData(SourceLocation TokenLoc, tok::TokenKind Kind,
 #pragma warning(disable : 4062)
 #endif
 void Sema::AddUnrealSpecifiersForDecl(Decl *D) {
+  if (inTemplateInstantiation())
+    return;
   if (NamedDecl *ND = dyn_cast<NamedDecl>(D)) {
     while (this->UnrealStack.size() > 0) {
       const auto &Current = this->UnrealStack[0];
