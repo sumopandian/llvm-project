@@ -9,7 +9,9 @@
 #include "clang/Lex/PPCallbacks.h"
 #include "clang/Lex/Preprocessor.h"
 #include "clang/Sema/Lookup.h"
+#include "llvm/Support/GlobPattern.h"
 #include "llvm/Support/Mutex.h"
+#include "llvm/Support/Path.h"
 #include "llvm/Support/ThreadPool.h"
 #include "llvm/Support/YAMLParser.h"
 #include "llvm/Support/YAMLTraits.h"
@@ -232,6 +234,21 @@ enum ClangRulesTraversalMode : int8_t {
   CRTM_IgnoreUnlessSpelledInSource,
 };
 
+/// One entry of 'ExcludeDirectories': a glob pattern, compiled when the
+/// .clang-rules file is read.
+struct ClangRulesExcludeDirectory {
+  /// The pattern as written in the .clang-rules file.
+  std::string Pattern;
+  /// The normalized pattern Glob was created from. GlobPattern keeps a
+  /// StringRef into this text, so it lives on the heap and is shared by copies:
+  /// its address does not change when the entry is moved or copied.
+  std::shared_ptr<const std::string> GlobText;
+  /// The compiled pattern. It matches a directory path relative to the
+  /// .clang-rules file, with '/' separators ('*' also matches '/'), lowercased
+  /// on Windows.
+  std::optional<llvm::GlobPattern> Glob;
+};
+
 /// Defines a static analysis rule to run during compilation.
 struct ClangRulesRule {
   /// The unique name of the rule sans namespace. You can reference rules in
@@ -321,6 +338,12 @@ struct ClangRulesRuleset {
 
 /// Maps to a configuration provided by a .clang-rules file.
 struct ClangRules {
+  /// Directories where no rule and no IWYU analysis apply. The nearest
+  /// .clang-rules file above a source file decides: a deeper .clang-rules file
+  /// replaces the patterns of its parents, and when it omits this setting no
+  /// directory is excluded below it. A directory below an excluded directory
+  /// is excluded too.
+  std::vector<ClangRulesExcludeDirectory> ExcludeDirectories;
   /// The namespace of rules and rulesets defined in this configuration
   /// document.
   std::string Namespace;
@@ -340,6 +363,7 @@ LLVM_YAML_IS_SEQUENCE_VECTOR(clang::rulesets::config::ClangRulesRulesetRule);
 LLVM_YAML_IS_SEQUENCE_VECTOR(clang::rulesets::config::ClangRulesRulesetRuleset);
 LLVM_YAML_IS_SEQUENCE_VECTOR(clang::rulesets::config::ClangRulesRule);
 LLVM_YAML_IS_SEQUENCE_VECTOR(clang::rulesets::config::ClangRulesRuleset);
+LLVM_YAML_IS_SEQUENCE_VECTOR(clang::rulesets::config::ClangRulesExcludeDirectory);
 LLVM_YAML_IS_DOCUMENT_LIST_VECTOR(clang::rulesets::config::ClangRules);
 
 namespace llvm::yaml {
@@ -406,6 +430,36 @@ struct ScalarEnumerationTraits<
   }
 };
 
+template <>
+struct ScalarTraits<clang::rulesets::config::ClangRulesExcludeDirectory> {
+  static void
+  output(const clang::rulesets::config::ClangRulesExcludeDirectory &Val,
+         void *, raw_ostream &Out) {
+    Out << Val.Pattern;
+  }
+  static StringRef
+  input(StringRef Scalar, void *,
+        clang::rulesets::config::ClangRulesExcludeDirectory &Val) {
+    Val.Pattern = Scalar.str();
+    std::string Normalized = Scalar.rtrim("/\\").str();
+    std::replace(Normalized.begin(), Normalized.end(), '\\', '/');
+    if (llvm::sys::path::is_style_windows(llvm::sys::path::Style::native)) {
+      Normalized = StringRef(Normalized).lower();
+    }
+    auto GlobText = std::make_shared<const std::string>(std::move(Normalized));
+    llvm::Expected<llvm::GlobPattern> Glob =
+        llvm::GlobPattern::create(*GlobText, /*MaxSubPatterns=*/64);
+    if (!Glob) {
+      llvm::consumeError(Glob.takeError());
+      return "invalid glob pattern in ExcludeDirectories";
+    }
+    Val.GlobText = std::move(GlobText);
+    Val.Glob = std::move(*Glob);
+    return StringRef();
+  }
+  static QuotingType mustQuote(StringRef) { return QuotingType::Single; }
+};
+
 template <> struct MappingTraits<clang::rulesets::config::ClangRulesRule> {
   static void mapping(IO &IO, clang::rulesets::config::ClangRulesRule &Rule) {
     IO.mapRequired("Name", Rule.Name);
@@ -470,6 +524,7 @@ template <> struct MappingTraits<clang::rulesets::config::ClangRulesRuleset> {
 
 template <> struct MappingTraits<clang::rulesets::config::ClangRules> {
   static void mapping(IO &IO, clang::rulesets::config::ClangRules &Rules) {
+    IO.mapOptional("ExcludeDirectories", Rules.ExcludeDirectories);
     IO.mapRequired("Namespace", Rules.Namespace);
     IO.mapOptional("Rulesets", Rules.Rulesets);
     IO.mapOptional("Rules", Rules.Rules);
@@ -530,6 +585,10 @@ public:
   bool Materialized;
   // The effective rules config that applies to this directory.
   ClangRulesetsEffectiveConfig *EffectiveConfig;
+  // Whether ExcludeDirectories excludes this directory, once computed by
+  // isExcluded(). Excluded directories keep their EffectiveConfig, since
+  // subdirectories with their own .clang-rules file inherit from it.
+  std::optional<bool> Excluded;
 };
 
 class ClangRulesetsTiming {
@@ -751,7 +810,7 @@ public:
     // files.
     if (!IWYUIncludeMustTrack.contains(*LastIWYUFileEntry)) {
       auto DirState = this->Dirs.find(LastIWYUFileEntry->getDir());
-      if (DirState == this->Dirs.end()) {
+      if (DirState == this->Dirs.end() || this->isExcluded(DirState)) {
         return;
       }
       if (!DirState->second.Materialized) {
@@ -806,6 +865,9 @@ public:
       }
     }
     {
+      if (this->isExcluded(DirState)) {
+        return;
+      }
       if (!DirState->second.Materialized) {
         RULESET_TIME_REGION_BEFORE_ANALYSIS(
             this->CI, MaterializationTimer, this->Timing,
@@ -925,6 +987,9 @@ public:
       }
     }
     {
+      if (this->isExcluded(DirState)) {
+        return;
+      }
       if (!DirState->second.Materialized) {
         RULESET_TIME_REGION_BEFORE_ANALYSIS(
             this->CI, MaterializationTimer, this->Timing,
@@ -980,6 +1045,9 @@ private:
   evaluateIWYUAnalysis(FileEntryRef CurrentFile) {
     auto DirState = Dirs.find(CurrentFile.getDir());
     if (DirState != Dirs.end()) {
+      if (this->isExcluded(DirState)) {
+        return config::ClangRulesIWYUAnalysis::CRIA_Off;
+      }
       if (!DirState->second.Materialized) {
         // @note: Any file that does not have a materialized state at this point
         // has no .clang-rules file anywhere in it's hierarchy (because
@@ -1434,6 +1502,68 @@ private:
 
     // Return the loaded rules.
     return LoadedDocuments;
+  }
+
+  // Whether no rule and no IWYU analysis apply to files directly in this
+  // directory. The nearest .clang-rules file at or above the directory decides:
+  // its ExcludeDirectories patterns are matched against the directory's path
+  // relative to that file, and against each parent of that path.
+  bool isExcluded(
+      llvm::DenseMap<DirectoryEntryRef, ClangRulesetsDirectoryState>::iterator
+          DirState) {
+    if (DirState->second.Excluded.has_value()) {
+      return *DirState->second.Excluded;
+    }
+    DirState->second.Excluded = false;
+
+    // Find the nearest directory with a .clang-rules file. A directory is
+    // never excluded by its own .clang-rules file.
+    if (DirState->second.ActualOnDiskConfigs) {
+      return false;
+    }
+    OptionalDirectoryEntryRef RulesDirectory = DirState->second.ParentDirectory;
+    while (RulesDirectory &&
+           !this->Dirs[*RulesDirectory].ActualOnDiskConfigs) {
+      RulesDirectory = this->Dirs[*RulesDirectory].ParentDirectory;
+    }
+    if (!RulesDirectory) {
+      return false;
+    }
+
+    // Normalize both paths the same way as the patterns.
+    auto Normalize = [&](StringRef Name) {
+      llvm::SmallString<256> Path(Name);
+      CI.getFileManager().makeAbsolutePath(Path);
+      llvm::sys::path::remove_dots(Path, true);
+      std::string Result = Path.str().str();
+      std::replace(Result.begin(), Result.end(), '\\', '/');
+      if (llvm::sys::path::is_style_windows(llvm::sys::path::Style::native)) {
+        Result = StringRef(Result).lower();
+      }
+      return Result;
+    };
+    std::string RulesPath = Normalize(RulesDirectory->getName());
+    std::string Path = Normalize(DirState->first.getName());
+    if (!StringRef(Path).starts_with(RulesPath)) {
+      return false;
+    }
+
+    // Test the relative path and each of its parents: 'a/b/c', 'a/b', 'a'.
+    StringRef Relative = StringRef(Path).drop_front(RulesPath.size()).ltrim('/');
+    const auto &Configs = *this->Dirs[*RulesDirectory].ActualOnDiskConfigs;
+    while (!Relative.empty()) {
+      for (const auto &Document : Configs) {
+        for (const auto &Entry : Document.ExcludeDirectories) {
+          if (Entry.Glob && Entry.Glob->match(Relative)) {
+            DirState->second.Excluded = true;
+            return true;
+          }
+        }
+      }
+      size_t Slash = Relative.rfind('/');
+      Relative = Slash == StringRef::npos ? StringRef() : Relative.take_front(Slash);
+    }
+    return false;
   }
 
   void
@@ -1944,6 +2074,10 @@ public:
         auto DirState = this->Dirs.find(FileEntry->getDir());
         if (DirState == this->Dirs.end()) {
           // This is not a tracked directory - no rules apply.
+          continue;
+        }
+        if (this->isExcluded(DirState)) {
+          // ExcludeDirectories excludes this directory - no rules apply.
           continue;
         }
 
